@@ -1,6 +1,9 @@
 # Projection for fm-contributions.sh; its header owns the record contract.
 def supported_url:
   type == "string" and test("^https://github[.]com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/(pull|issues)/[1-9][0-9]*$");
+def contribution_kind: if split("/")[-2] == "issues" then "issue" else "pr" end;
+def unobserved_record:
+  {url:.,kind:contribution_kind,checked_at:null,error:null,observation:null,verdict:null,seen:[],pending:[],notified:[]};
 # Preserve legacy ownership and saved-record compatibility, including lookalike
 # hosts accepted by the historical regex; supported_url alone gates observation.
 # tests/fm-contributions.test.sh covers fresh, retained and mixed saved ownership.
@@ -16,6 +19,14 @@ def valid_record:
     and all(.pending[]; (.token | type == "string" and length > 0))
     and all(.seen[]; type == "string")
     and ((.notified // []) | type == "array" and all(.[]; type == "string"))
+    and ((.threads // []) | type == "array" and all(.[]; (.key | type == "string")
+      and (.raised == null or (.raised | fromdateiso8601 | type == "number"))
+      and (.acked == null or (.acked | fromdateiso8601 | type == "number"))))
+    and ((.unanswered // null) == null or (.unanswered | type == "object"
+      and (.source | type == "string") and (.author | type == "string")
+      and (.at | fromdateiso8601 | type == "number")
+      and (.raised == null or (.raised | fromdateiso8601 | type == "number"))
+      and (.acked == null or (.acked | fromdateiso8601 | type == "number"))))
     and (.error == null or (.error | type == "string"))
     and (.checked_at == null or (.checked_at | fromdateiso8601 | type == "number"))
     and (.retired == null or (.retired | (.actor == "captain")
@@ -31,6 +42,30 @@ def valid_record:
         and (.mergeable | IN("mergeable","conflicting","unknown")) and (.can_merge | type == "boolean")
         and (.review_decision | IN("","APPROVED","CHANGES_REQUESTED","REVIEW_REQUIRED"))
         else (.ready | type == "boolean") end))))) catch false;
+def duration_text($seconds):
+  if $seconds < 3600 then "\($seconds / 60 | floor)m" else "\($seconds / 3600 | floor)h" end;
+# Unanswered pull-request threads of one observation, keyed by event kind and id
+# so an edited comment stays one thread. A signal raised in this poll counts as
+# the thread's first raise.
+def tracked_threads($previous; $events; $new_tokens; $now_iso):
+  [$events[] | select(.unanswered == true)
+    | (.token | split(":") | .[:2] | join(":")) as $key
+    | {key:$key,type,source,author,at:(.at // null),
+       raised:(([$previous[]? | select(.key == $key) | .raised] | first)
+         // (if .token | IN($new_tokens[]) then $now_iso else null end)),
+       acked:([$previous[]? | select(.key == $key) | .acked] | first // null)}
+      + (if .review_bot == true then {review_bot:true} else {} end)];
+def due_threads($threads; $now; $age):
+  [$threads[] | (.at | try fromdateiso8601 catch null) as $at
+    | (([(.acked | try fromdateiso8601 catch null), (.raised | try fromdateiso8601 catch null)] | map(select(. != null)) | max) // null) as $ref
+    | ($ref == null or ($now - $ref) >= $age) as $snoozed
+    | select($at != null and ($now - $at) >= $age and $snoozed)];
+def reraise_event($thread; $now; $now_iso):
+  duration_text($now - ($thread.at | fromdateiso8601)) as $age
+  | {token:("unanswered:" + $thread.key + ":" + $now_iso),type:"unanswered",thread:$thread.key,
+     source:$thread.source,head:null,author:$thread.author,age:$age,
+     body:("no reply from the contribution author for " + $age)}
+    + (if $thread.review_bot == true then {review_bot:true} else {} end);
 def known($input; $saved):
   ([($input.tasks // [])[] | select(.kind != "secondmate")
      | select(.pr.url | canonical_url) | {task:.id,url:.pr.url}]
@@ -82,7 +117,10 @@ def projected($input; $saved; $now; $max_age):
        elif $hold != null then {actor:"captain",reason:$hold.hold_reason,hold:$hold.id}
        elif $fresh | not then {actor:"fleet",reason:($record.error // "contribution not recently checked")}
        elif $stale then {actor:"fleet",reason:"STALE maintainer verdict; reassess the current head"}
-       elif ($record.pending | length) > 0 then {actor:"fleet",reason:"incoming maintainer signal needs triage"}
+       elif ($record.pending | length) > 0 then {actor:"fleet",reason:(if all($record.pending[]; .review_bot == true)
+         then "incoming review-bot finding needs triage"
+         elif any($record.pending[]; .outside_reply == true) then "incoming issue reply needs triage"
+         else "incoming maintainer signal needs triage" end)}
        elif $record.kind == "issue" then
          if $o.ready then {actor:"fleet",reason:"filed issue is ready-for-pr"}
          else {actor:"maintainer",reason:"awaiting issue triage"} end
@@ -102,7 +140,7 @@ def projected($input; $saved; $now; $max_age):
          {actor:"fleet",reason:"checks green; merge is authorized by delivery posture"}
        elif $o.can_merge == true then {actor:"captain",reason:"checks green; merge approval needed"}
        else {actor:"maintainer",reason:"delivery awaits the maintainer"} end) as $action
-    | $k + {kind:($record.kind // (if ($k.url | contains("/issues/")) then "issue" else "pr" end)),
+    | $k + {kind:($record.kind // ($k.url | contribution_kind)),
          checked_at:$record.checked_at,checked:$fresh,final:$final,head:($observed_head // $recorded_head // $o.head),verdict:$verdict,reviews:$reviews,
          distinct_checks:($checks | length),missing_verdicts:(($no_verdict | length) + (($o.absent_checks // []) | length)),
          pending_checks:($pending | length),failed_checks:($failed | length),
